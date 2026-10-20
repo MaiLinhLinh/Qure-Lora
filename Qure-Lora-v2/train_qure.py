@@ -213,6 +213,8 @@ def main():
     ]
     max_epochs = int(configs["epoch"])
     is_lora_run = bool(configs.get("use_lora", False))
+    is_ensemble_run = bool(getattr(model, "is_lora_ensemble", False))
+    ensemble_members = int(getattr(model, "ensemble_members", 1))
     if is_lora_run:
         total_steps = max_epochs * len(train_dataloader)
         warmup_steps = int(configs.get("warmup_steps", 500))
@@ -316,22 +318,38 @@ def main():
             negative_images = negative_images.to(device, non_blocking=True)
             sentences = [txt_processors["eval"](caption) for caption in sentences]
 
-            with _autocast_context(device, use_amp):
-                scores = model(
-                    ref_images,
-                    tar_images,
-                    sentences,
-                    negative_images,
-                    configs["use_temp"],
-                )
-                log_softmax_scores = F.log_softmax(scores, dim=1)
-                target_probs = torch.zeros_like(log_softmax_scores)
-                target_probs[:, 0] = 1.0
-                loss = F.kl_div(
-                    log_softmax_scores, target_probs, reduction="batchmean"
-                )
-
-            scaler.scale(loss).backward()
+            if is_ensemble_run:
+                # All members contribute to one optimizer update.  Dividing the
+                # loss preserves the learning-rate scale of a single LoRA run.
+                member_losses = []
+                for member_idx in range(ensemble_members):
+                    with _autocast_context(device, use_amp):
+                        scores = model(
+                            ref_images, tar_images, sentences, negative_images,
+                            configs["use_temp"], ensemble_member=member_idx,
+                        )
+                        log_softmax_scores = F.log_softmax(scores, dim=1)
+                        target_probs = torch.zeros_like(log_softmax_scores)
+                        target_probs[:, 0] = 1.0
+                        member_loss = F.kl_div(
+                            log_softmax_scores, target_probs, reduction="batchmean"
+                        )
+                    member_losses.append(member_loss)
+                    scaler.scale(member_loss / ensemble_members).backward()
+                loss = torch.stack([item.detach() for item in member_losses]).mean()
+            else:
+                with _autocast_context(device, use_amp):
+                    scores = model(
+                        ref_images, tar_images, sentences, negative_images,
+                        configs["use_temp"],
+                    )
+                    log_softmax_scores = F.log_softmax(scores, dim=1)
+                    target_probs = torch.zeros_like(log_softmax_scores)
+                    target_probs[:, 0] = 1.0
+                    loss = F.kl_div(
+                        log_softmax_scores, target_probs, reduction="batchmean"
+                    )
+                scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
             global_step += 1
@@ -358,6 +376,7 @@ def main():
             "lr_task": learning_rates.get("task"),
             "epoch": epoch + 1,
             "global_step": global_step,
+            "ensemble_members": ensemble_members,
         }
         print(
             f"[EPOCH {epoch + 1}/{max_epochs}] "
@@ -424,6 +443,7 @@ def main():
                 "trainable_parameters": sum(
                     parameter.numel() for parameter in trainable_parameters
                 ),
+                "ensemble_members": ensemble_members,
                 "optimizer": "AdamW",
                 "scheduler": (
                     "linear_warmup_cosine_per_step"

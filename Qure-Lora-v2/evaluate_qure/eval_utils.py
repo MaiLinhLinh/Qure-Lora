@@ -20,12 +20,22 @@ def eval_fiq(model, txt_processors, test_dataloaders, epoch, configs):
         cur_test_samples_dataloader = cur_test_dataloader['samples']
         cur_test_query_dataloader = cur_test_dataloader['query']
 
-        index_features, index_names = model.extract_target_features(cur_test_samples_dataloader,
-                                                                    configs['use_temp'], device)
-        predicted_features, target_names = model.extract_query_features_fiq(
-            cur_test_query_dataloader, configs['use_temp'], txt_processors, device)
-
-        scores = model.score(predicted_features, index_features)
+        if getattr(model, "is_lora_ensemble", False):
+            index_features, index_names = model.extract_target_features_ensemble(
+                cur_test_samples_dataloader, configs['use_temp'], device
+            )
+            predicted_features, target_names = model.extract_query_features_fiq_ensemble(
+                cur_test_query_dataloader, configs['use_temp'], txt_processors, device
+            )
+            scores = model.score_ensemble(predicted_features, index_features)
+        else:
+            index_features, index_names = model.extract_target_features(
+                cur_test_samples_dataloader, configs['use_temp'], device
+            )
+            predicted_features, target_names = model.extract_query_features_fiq(
+                cur_test_query_dataloader, configs['use_temp'], txt_processors, device
+            )
+            scores = model.score(predicted_features, index_features)
 
         sorted_indices = torch.argsort(scores, dim=-1, descending=True).cpu()
         sorted_index_names = np.array(index_names)[sorted_indices]
@@ -78,12 +88,26 @@ def eval_cirr(model, txt_processors, test_dataloaders, epoch, configs):
         cur_test_samples_dataloader = cur_test_dataloader['samples']
         cur_test_query_dataloader = cur_test_dataloader['query']
 
-        index_features, index_names = model.extract_target_features(cur_test_samples_dataloader,
-                                                                    configs['use_temp'], device)
-        predicted_features, reference_names, target_names, group_members, pairs_id = model.extract_query_features_cirr_val(
-            cur_test_query_dataloader, configs['use_temp'], txt_processors, device)
-
-        scores = model.score(predicted_features, index_features)
+        if getattr(model, "is_lora_ensemble", False):
+            index_features, index_names = model.extract_target_features_ensemble(
+                cur_test_samples_dataloader, configs['use_temp'], device
+            )
+            (
+                predicted_features, reference_names, target_names, group_members, pairs_id
+            ) = model.extract_query_features_cirr_val_ensemble(
+                cur_test_query_dataloader, configs['use_temp'], txt_processors, device
+            )
+            scores = model.score_ensemble(predicted_features, index_features)
+        else:
+            index_features, index_names = model.extract_target_features(
+                cur_test_samples_dataloader, configs['use_temp'], device
+            )
+            (
+                predicted_features, reference_names, target_names, group_members, pairs_id
+            ) = model.extract_query_features_cirr_val(
+                cur_test_query_dataloader, configs['use_temp'], txt_processors, device
+            )
+            scores = model.score(predicted_features, index_features)
 
         sorted_indices = torch.argsort(scores, dim=-1, descending=True).cpu()
         sorted_index_names = np.array(index_names)[sorted_indices]

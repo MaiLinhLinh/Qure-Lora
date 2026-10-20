@@ -214,25 +214,49 @@ class FashionIQDataset(Dataset):
         sample_dataloader = self.get_sample_loader(batch_size=rerank_batch_size)
         query_dataloader = self.get_query_loader(batch_size=rerank_batch_size)
 
-        predicted_features, _ = model.extract_query_features_fiq(query_dataloader, configs['use_temp'], txt_processors, device)
-        index_features, index_names = model.extract_target_features(sample_dataloader, configs['use_temp'], device)
+        if getattr(model, "is_lora_ensemble", False):
+            predicted_features, _ = model.extract_query_features_fiq_ensemble(
+                query_dataloader, configs['use_temp'], txt_processors, device
+            )
+            index_features, index_names = model.extract_target_features_ensemble(
+                sample_dataloader, configs['use_temp'], device
+            )
+        else:
+            predicted_features, _ = model.extract_query_features_fiq(
+                query_dataloader, configs['use_temp'], txt_processors, device
+            )
+            index_features, index_names = model.extract_target_features(
+                sample_dataloader, configs['use_temp'], device
+            )
 
         # Do not materialize the full [num_queries, num_gallery, 32] tensor.
         # For FashionIQ this would be approximately 10.4 billion fp32 values
         # before max-reduction.  Compute exactly the same scores in query and
         # gallery chunks instead.
+        gallery_feature_count = (
+            index_features[0].size(0)
+            if getattr(model, "is_lora_ensemble", False)
+            else index_features.size(0)
+        )
         for query_start in tqdm(
             range(0, len(self.triplets), rerank_batch_size),
             desc="Reranking with score and image similarity",
         ):
             query_end = min(query_start + rerank_batch_size, len(self.triplets))
             query_scores_chunks = []
-            for gallery_start in range(0, index_features.size(0), gallery_chunk_size):
-                gallery_end = min(gallery_start + gallery_chunk_size, index_features.size(0))
+            for gallery_start in range(0, gallery_feature_count, gallery_chunk_size):
+                gallery_end = min(gallery_start + gallery_chunk_size, gallery_feature_count)
                 query_scores_chunks.append(
-                    model.score(
-                        predicted_features[query_start:query_end],
-                        index_features[gallery_start:gallery_end],
+                    (
+                        model.score_ensemble(
+                            [features[query_start:query_end] for features in predicted_features],
+                            [features[gallery_start:gallery_end] for features in index_features],
+                        )
+                        if getattr(model, "is_lora_ensemble", False)
+                        else model.score(
+                            predicted_features[query_start:query_end],
+                            index_features[gallery_start:gallery_end],
+                        )
                     )
                 )
             scores = torch.cat(query_scores_chunks, dim=1)

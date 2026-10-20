@@ -33,12 +33,17 @@ from lora.utils import (
     DEFAULT_TARGET_MODULES,
     adapter_context,
     count_trainable_parameters,
+    ensemble_adapter_context,
     get_lora_state_dict,
     get_non_lora_trainable_state_dict,
+    mark_ensemble_lora_and_task_params_trainable,
     mark_lora_and_task_params_trainable,
+    replace_ensemble_linear_modules,
     replace_linear_modules,
+    set_active_ensemble_adapter,
     set_active_adapter,
     target_modules_for_scope,
+    validate_ensemble_lora_model,
     validate_lora_model,
 )
 
@@ -108,6 +113,9 @@ class Blip2QuRe(Blip2Base):
 
         self.max_txt_len = max_txt_len
         self._lora_configured = False
+        self._lora_ensemble_configured = False
+        self._ensemble_members = 1
+        self._active_ensemble_member = 0
         self._active_adapter = None
 
     def configure_lora(self, lora_config=None):
@@ -116,6 +124,10 @@ class Blip2QuRe(Blip2Base):
             raise RuntimeError("LoRA has already been configured")
 
         config = dict(lora_config or {})
+        ensemble_members = int(config.get("ensemble_members", 1))
+        if ensemble_members > 1:
+            return self.configure_lora_ensemble(config)
+
         lora_mode = config.get("lora_mode", "separate")
         target_scope = config.get("target_scope")
         if target_scope is not None:
@@ -136,30 +148,109 @@ class Blip2QuRe(Blip2Base):
         validate_lora_model(self)
         return self
 
+    def configure_lora_ensemble(self, lora_config=None):
+        """Inject independent reference/candidate LoRA pairs per member."""
+        if self._lora_configured or self._lora_ensemble_configured:
+            raise RuntimeError("LoRA has already been configured")
+
+        config = dict(lora_config or {})
+        num_members = int(config.get("ensemble_members", 4))
+        if num_members <= 1:
+            raise ValueError("ensemble_members must be greater than one")
+        if config.get("lora_mode", "separate") != "separate":
+            raise ValueError("LoRA ensemble requires lora_mode='separate'")
+
+        target_scope = config.get("target_scope")
+        if target_scope is not None:
+            config["target_modules"] = target_modules_for_scope(target_scope)
+        replaced_names = replace_ensemble_linear_modules(self.Qformer.bert, config)
+        if not replaced_names:
+            raise RuntimeError("no target Q-Former Linear modules were replaced")
+
+        mark_ensemble_lora_and_task_params_trainable(self)
+        self._lora_ensemble_configured = True
+        self._lora_configured = True
+        self._ensemble_members = num_members
+        self._lora_target_names = tuple(replaced_names)
+        self._lora_mode = "separate"
+        self._lora_lambda = float(config.get("lora_lambda", 1.0))
+        self._lora_target_scope = target_scope
+        self._active_ensemble_member = 0
+        self._active_adapter = "candidate"
+        set_active_ensemble_adapter(
+            self.Qformer.bert,
+            self._active_ensemble_member,
+            self._active_adapter,
+        )
+        validate_ensemble_lora_model(self)
+        return self
+
+    @property
+    def is_lora_ensemble(self):
+        return self._lora_ensemble_configured
+
+    @property
+    def ensemble_members(self):
+        return self._ensemble_members if self._lora_ensemble_configured else 1
+
     def set_active_adapter(self, adapter_name):
         if not self._lora_configured:
             raise RuntimeError("configure_lora() must be called first")
-        set_active_adapter(self.Qformer.bert, adapter_name)
+        if self._lora_ensemble_configured:
+            set_active_ensemble_adapter(
+                self.Qformer.bert,
+                self._active_ensemble_member,
+                adapter_name,
+            )
+        else:
+            set_active_adapter(self.Qformer.bert, adapter_name)
         self._active_adapter = adapter_name
 
     def adapter_context(self, adapter_name):
         if not self._lora_configured:
             raise RuntimeError("configure_lora() must be called first")
+        if self._lora_ensemble_configured:
+            return ensemble_adapter_context(
+                self.Qformer.bert,
+                self._active_ensemble_member,
+                adapter_name,
+            )
         return adapter_context(self.Qformer.bert, adapter_name)
 
-    def _adapter_scope(self, adapter_name):
+    def set_active_ensemble_member(self, member_idx):
+        if not self._lora_ensemble_configured:
+            raise RuntimeError("LoRA ensemble has not been configured")
+        member_idx = int(member_idx)
+        if not 0 <= member_idx < self._ensemble_members:
+            raise ValueError(
+                f"unknown ensemble member {member_idx}; expected an index in "
+                f"[0, {self._ensemble_members - 1}]"
+            )
+        set_active_ensemble_adapter(self.Qformer.bert, member_idx, self._active_adapter)
+        self._active_ensemble_member = member_idx
+
+    def _adapter_scope(self, adapter_name, ensemble_member=None):
         if self._lora_configured:
             if self._lora_mode == "query_only":
                 adapter_name = "reference" if adapter_name == "reference" else "base"
             elif self._lora_mode == "candidate_only":
                 adapter_name = "candidate" if adapter_name == "candidate" else "base"
-            return self.adapter_context(adapter_name)
+            if self._lora_ensemble_configured:
+                member_idx = (
+                    self._active_ensemble_member
+                    if ensemble_member is None
+                    else int(ensemble_member)
+                )
+                return ensemble_adapter_context(
+                    self.Qformer.bert, member_idx, adapter_name
+                )
+            return adapter_context(self.Qformer.bert, adapter_name)
         return contextlib.nullcontext()
 
-    def _encode_reference(self, ref_images, text_tokens):
+    def _encode_reference(self, ref_images, text_tokens, ensemble_member=None):
         device = ref_images.device
 
-        with self._adapter_scope("reference"):
+        with self._adapter_scope("reference", ensemble_member):
             with self.maybe_autocast():
                 ref_image_embedding = self.ln_vision(
                     self.visual_encoder(ref_images)
@@ -190,10 +281,10 @@ class Blip2QuRe(Blip2Base):
 
             return query_output.last_hidden_state[:, : query_tokens.size(1), :]
 
-    def _encode_candidate(self, images):
+    def _encode_candidate(self, images, ensemble_member=None):
         device = images.device
 
-        with self._adapter_scope("candidate"):
+        with self._adapter_scope("candidate", ensemble_member):
             with self.maybe_autocast():
                 image_embedding = self.ln_vision(self.visual_encoder(images))
             image_embedding = image_embedding.float()
@@ -230,7 +321,10 @@ class Blip2QuRe(Blip2Base):
         result_trainable = self.load_state_dict(trainable_state, strict=False)
         return result_lora, result_trainable
 
-    def forward(self, ref_images, tar_images, sentences, negative_images, use_temp):
+    def forward(
+        self, ref_images, tar_images, sentences, negative_images, use_temp,
+        ensemble_member=None,
+    ):
         device = ref_images.device
 
         text_tokens = self.tokenizer(
@@ -241,11 +335,17 @@ class Blip2QuRe(Blip2Base):
             return_tensors="pt",
         ).to(device)
 
-        query_embeds = self._encode_reference(ref_images, text_tokens)
+        query_embeds = self._encode_reference(
+            ref_images, text_tokens, ensemble_member=ensemble_member
+        )
         projected_query = self.text_proj(query_embeds).mean(dim=1)
 
-        tar_image_embeds = self._encode_candidate(tar_images)
-        neg_image_embeds = self._encode_candidate(negative_images)
+        tar_image_embeds = self._encode_candidate(
+            tar_images, ensemble_member=ensemble_member
+        )
+        neg_image_embeds = self._encode_candidate(
+            negative_images, ensemble_member=ensemble_member
+        )
 
         tar_projected_image = self.vision_proj(tar_image_embeds)
         neg_projected_image = self.vision_proj(neg_image_embeds)
@@ -268,7 +368,9 @@ class Blip2QuRe(Blip2Base):
         return scores
 
     @torch.no_grad()
-    def extract_target_features(self, dataloader, use_temp, device):
+    def extract_target_features(
+        self, dataloader, use_temp, device, ensemble_member=None
+    ):
         feature_dim = 256
         index_features = torch.empty((0, 32, feature_dim)).to(device, non_blocking=True)
         index_names = []
@@ -276,7 +378,9 @@ class Blip2QuRe(Blip2Base):
         for images, names in tqdm(dataloader, desc="Extract Sample Features"):
             images = images.to(device, non_blocking=True)
 
-            candidate_features = self._encode_candidate(images)
+            candidate_features = self._encode_candidate(
+                images, ensemble_member=ensemble_member
+            )
             batch_features = self.vision_proj(candidate_features)
             batch_features = F.normalize(batch_features, dim=-1)
             index_features = torch.vstack((index_features, batch_features))
@@ -285,7 +389,9 @@ class Blip2QuRe(Blip2Base):
 
 
     @torch.no_grad()
-    def extract_query_features_fiq(self, dataloader, use_temp, txt_processors, device):
+    def extract_query_features_fiq(
+        self, dataloader, use_temp, txt_processors, device, ensemble_member=None
+    ):
 
         feature_dim = 256
 
@@ -304,7 +410,9 @@ class Blip2QuRe(Blip2Base):
             ).to(device)
 
             ref_images = ref_images.to(device, non_blocking=True)
-            query_embeds = self._encode_reference(ref_images, text_tokens)
+            query_embeds = self._encode_reference(
+                ref_images, text_tokens, ensemble_member=ensemble_member
+            )
             query_features = self.text_proj(query_embeds).mean(dim=1)
             # query_features = query_features.mean(dim=1)
             query_features = F.normalize(query_features, dim=-1)
@@ -316,7 +424,9 @@ class Blip2QuRe(Blip2Base):
 
 
     @torch.no_grad()
-    def extract_query_features_cirr(self, dataloader, use_temp, txt_processors, device):
+    def extract_query_features_cirr(
+        self, dataloader, use_temp, txt_processors, device, ensemble_member=None
+    ):
 
         feature_dim = 256
 
@@ -339,7 +449,9 @@ class Blip2QuRe(Blip2Base):
 
             batch_group_members = np.array(batch_group_members).tolist()
             ref_images = ref_images.to(device, non_blocking=True)
-            query_embeds = self._encode_reference(ref_images, text_tokens)
+            query_embeds = self._encode_reference(
+                ref_images, text_tokens, ensemble_member=ensemble_member
+            )
             query_features = self.text_proj(query_embeds).mean(dim=1)
             # query_features = query_features.mean(dim=1)
             if use_temp:
@@ -410,7 +522,9 @@ class Blip2QuRe(Blip2Base):
         return predicted_features.cpu(), query_ids_list
 
     @torch.no_grad()
-    def extract_query_features_cirr_val(self, dataloader, use_temp, txt_processors, device):
+    def extract_query_features_cirr_val(
+        self, dataloader, use_temp, txt_processors, device, ensemble_member=None
+    ):
 
         feature_dim = 256
 
@@ -435,7 +549,9 @@ class Blip2QuRe(Blip2Base):
 
             batch_group_members = np.array(batch_group_members).tolist()
             ref_images = ref_images.to(device, non_blocking=True)
-            query_embeds = self._encode_reference(ref_images, text_tokens)
+            query_embeds = self._encode_reference(
+                ref_images, text_tokens, ensemble_member=ensemble_member
+            )
             query_features = self.text_proj(query_embeds).mean(dim=1)
             # query_features = query_features.mean(dim=1)
             if use_temp:
@@ -455,8 +571,118 @@ class Blip2QuRe(Blip2Base):
         # scores = scores / self.temp.cpu()
         return scores
 
+    def score_ensemble(self, query_features_by_member, target_features_by_member):
+        """Average the retrieval-score matrices of all ensemble members."""
+        if not self._lora_ensemble_configured:
+            return self.score(query_features_by_member, target_features_by_member)
+        if len(query_features_by_member) != self._ensemble_members:
+            raise ValueError("query features do not contain all ensemble members")
+        if len(target_features_by_member) != self._ensemble_members:
+            raise ValueError("target features do not contain all ensemble members")
+        member_scores = [
+            self.score(query_features, target_features)
+            for query_features, target_features in zip(
+                query_features_by_member, target_features_by_member
+            )
+        ]
+        return torch.stack(member_scores, dim=0).mean(dim=0)
+
+    def extract_target_features_ensemble(self, dataloader, use_temp, device):
+        if not self._lora_ensemble_configured:
+            features, names = self.extract_target_features(dataloader, use_temp, device)
+            return [features], names
+        member_features = []
+        names = None
+        for member_idx in range(self._ensemble_members):
+            features, member_names = self.extract_target_features(
+                dataloader, use_temp, device, ensemble_member=member_idx
+            )
+            if names is None:
+                names = member_names
+            elif names != member_names:
+                raise RuntimeError("ensemble members produced different gallery order")
+            member_features.append(features)
+        return member_features, names
+
+    def extract_query_features_fiq_ensemble(
+        self, dataloader, use_temp, txt_processors, device
+    ):
+        if not self._lora_ensemble_configured:
+            features, names = self.extract_query_features_fiq(
+                dataloader, use_temp, txt_processors, device
+            )
+            return [features], names
+        member_features = []
+        names = None
+        for member_idx in range(self._ensemble_members):
+            features, member_names = self.extract_query_features_fiq(
+                dataloader, use_temp, txt_processors, device,
+                ensemble_member=member_idx,
+            )
+            if names is None:
+                names = member_names
+            elif names != member_names:
+                raise RuntimeError("ensemble members produced different query order")
+            member_features.append(features)
+        return member_features, names
+
+    def extract_query_features_cirr_ensemble(
+        self, dataloader, use_temp, txt_processors, device
+    ):
+        if not self._lora_ensemble_configured:
+            features, reference_names, group_members, pairs_ids = (
+                self.extract_query_features_cirr(
+                    dataloader, use_temp, txt_processors, device
+                )
+            )
+            return [features], reference_names, group_members, pairs_ids
+        member_features = []
+        reference_names = group_members = pairs_ids = None
+        for member_idx in range(self._ensemble_members):
+            features, member_reference_names, member_group_members, member_pairs_ids = (
+                self.extract_query_features_cirr(
+                    dataloader, use_temp, txt_processors, device,
+                    ensemble_member=member_idx,
+                )
+            )
+            if reference_names is None:
+                reference_names, group_members, pairs_ids = (
+                    member_reference_names, member_group_members, member_pairs_ids
+                )
+            elif (reference_names != member_reference_names
+                  or group_members != member_group_members
+                  or pairs_ids != member_pairs_ids):
+                raise RuntimeError("ensemble members produced different CIRR query order")
+            member_features.append(features)
+        return member_features, reference_names, group_members, pairs_ids
+
+    def extract_query_features_cirr_val_ensemble(
+        self, dataloader, use_temp, txt_processors, device
+    ):
+        if not self._lora_ensemble_configured:
+            result = self.extract_query_features_cirr_val(
+                dataloader, use_temp, txt_processors, device
+            )
+            return [result[0]], *result[1:]
+        member_features = []
+        metadata = None
+        for member_idx in range(self._ensemble_members):
+            result = self.extract_query_features_cirr_val(
+                dataloader, use_temp, txt_processors, device,
+                ensemble_member=member_idx,
+            )
+            features, member_metadata = result[0], result[1:]
+            if metadata is None:
+                metadata = member_metadata
+            elif metadata != member_metadata:
+                raise RuntimeError("ensemble members produced different CIRR validation order")
+            member_features.append(features)
+        return member_features, *metadata
+
     @torch.no_grad()
-    def extract_target_image_features_fiq(self, dataloader, device):
+    def extract_target_image_features_fiq(
+        self, dataloader, device, ensemble_member=None
+    ):
 
         feature_dim = 256
         index_features = torch.empty((0, 32, feature_dim)).to(device, non_blocking=True)
@@ -470,7 +696,9 @@ class Blip2QuRe(Blip2Base):
             target_image = torch.cat(target_images, dim=0)
             target_image = target_image.to(device, non_blocking=True)
 
-            candidate_features = self._encode_candidate(target_image)
+            candidate_features = self._encode_candidate(
+                target_image, ensemble_member=ensemble_member
+            )
             batch_features = self.vision_proj(candidate_features)
             batch_features = F.normalize(batch_features, dim=-1)
             index_features = torch.vstack((index_features, batch_features))

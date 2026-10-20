@@ -50,6 +50,9 @@ def _validate_ablation_config(config):
     mode = config.get("lora_mode", lora.get("lora_mode", "separate"))
     scope = config.get("target_scope", lora.get("target_scope", "both"))
     lam = config.get("lora_lambda", lora.get("lora_lambda", 1.0))
+    ensemble_members = int(
+        config.get("ensemble_members", lora.get("ensemble_members", 1))
+    )
 
     if mode not in valid_modes:
         raise ValueError(f"lora_mode must be one of {sorted(valid_modes)}, got {mode!r}")
@@ -57,11 +60,23 @@ def _validate_ablation_config(config):
         raise ValueError(f"target_scope must be one of {sorted(valid_scopes)}, got {scope!r}")
     if float(lam) < 0:
         raise ValueError("lora_lambda must be non-negative")
+    if ensemble_members <= 0:
+        raise ValueError("ensemble_members must be positive")
+    if ensemble_members > 1 and mode != "separate":
+        raise ValueError("ensemble_members > 1 requires lora_mode='separate'")
 
     config["lora_mode"] = mode
     config["target_scope"] = scope
     config["lora_lambda"] = float(lam)
-    lora.update({"lora_mode": mode, "target_scope": scope, "lora_lambda": float(lam)})
+    config["ensemble_members"] = ensemble_members
+    lora.update(
+        {
+            "lora_mode": mode,
+            "target_scope": scope,
+            "lora_lambda": float(lam),
+            "ensemble_members": ensemble_members,
+        }
+    )
     config["lora"] = lora
 
     if int(config.get("batch_size", 0)) <= 0:

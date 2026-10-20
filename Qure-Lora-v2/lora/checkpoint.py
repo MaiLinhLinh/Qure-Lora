@@ -59,7 +59,13 @@ def make_checkpoint(model, optimizer=None, scheduler=None, scaler=None,
     configs = dict(configs or {})
     payload = {
         "format_version": CHECKPOINT_FORMAT_VERSION,
-        "checkpoint_type": "qure_lora" if getattr(model, "_lora_configured", False) else "qure_full",
+        "checkpoint_type": (
+            "qure_lora_ensemble"
+            if getattr(model, "is_lora_ensemble", False)
+            else "qure_lora"
+            if getattr(model, "_lora_configured", False)
+            else "qure_full"
+        ),
         "epoch": int(epoch),
         "global_step": int(global_step),
         "configs": configs,
@@ -118,6 +124,17 @@ def load_checkpoint(path, model, optimizer=None, scheduler=None, scaler=None,
             raise ValueError(
                 "The model is configured for LoRA but the checkpoint has no "
                 "lora_state_dict."
+            )
+        expected_type = (
+            "qure_lora_ensemble"
+            if getattr(model, "is_lora_ensemble", False)
+            else "qure_lora"
+        )
+        checkpoint_type = checkpoint.get("checkpoint_type")
+        if checkpoint_type is not None and checkpoint_type != expected_type:
+            raise ValueError(
+                f"Checkpoint type {checkpoint_type!r} is incompatible with "
+                f"the configured model type {expected_type!r}."
             )
         model.load_lora_checkpoint(checkpoint)
     elif "model_state_dict" in checkpoint:
