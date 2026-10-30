@@ -1,0 +1,17 @@
+{
+  "loss": 0.021325233512454564,
+  "loss_contrastive": 0.021325233512454564,
+  "loss_var": 0.0,
+  "lr": 5e-08,
+  "epoch": 30,
+  "global_step": 33750,
+  "fashionIQ_dress_recall@10": 44.57114526524541,
+  "fashionIQ_dress_recall@50": 68.4680218145761,
+  "fashionIQ_shirt_recall@10": 50.98135426889107,
+  "fashionIQ_shirt_recall@50": 71.44259077526988,
+  "fashionIQ_toptee_recall@10": 52.57521672616012,
+  "fashionIQ_toptee_recall@50": 75.31871494135645,
+  "average_recall_at10": 49.37590542009887,
+  "average_recall_at50": 71.74310917706748,
+  "average_recall": 60.55950729858317
+}

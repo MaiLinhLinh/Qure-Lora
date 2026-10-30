@@ -1,0 +1,10 @@
+# Model checkpoints: khoảng 2.8 GB/file
+Checkpoint/**/*.pt
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Log/temporary files
+logs/
+outputs/
