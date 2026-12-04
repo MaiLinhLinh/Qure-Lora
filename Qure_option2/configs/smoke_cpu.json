@@ -1,0 +1,40 @@
+{
+  "fashioniq_root": "../Chay_Thu_Lora/fashing_iq",
+  "blip2_checkpoint": "../Chay_Thu_Lora/Code-ablation/checkpoints/blip2_pretrained_vitL.pth",
+  "clip_checkpoint": "../Chay_Thu_Lora/Code-ablation/checkpoints/clip_vit_L.pth",
+  "hf_cache": "../Chay_Thu_Lora/Code-ablation/checkpoints/hf_cache",
+  "output_dir": "runs/smoke_cpu",
+
+  "epochs": 1,
+  "batch_size": 4,
+  "eval_batch_size": 4,
+  "num_workers": 0,
+  "image_size": 224,
+  "target_ratio": 1.25,
+  "max_txt_len": 32,
+  "vit_precision": "fp32",
+  "amp": false,
+  "seed": 1000,
+
+  "init_lr": 5e-06,
+  "min_lr": 5e-08,
+  "fusion_lr": 1e-04,
+  "weight_decay": 0.05,
+
+  "summary": "qformer",
+  "topk": 8,
+  "score_dim": 256,
+  "mlp_hidden": 768,
+  "num_heads": 12,
+  "dropout": 0.1,
+
+  "rare_boost": true,
+  "rare_gamma": 2.2,
+  "rare_eta": 0.8,
+  "rare_momentum": 0.99,
+  "rare_warmup_steps": 1,
+
+  "train_limit": 16,
+  "max_steps": 3,
+  "val_query_limit": 4
+}
